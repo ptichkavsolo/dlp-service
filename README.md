@@ -40,7 +40,7 @@ DLP/
 ├── config/
 │   └── blacklist.yaml
 ├── docs/
-│   └── dlp-api-contract.md
+│   └── dlp-contract-stable.md
 ├── requirements.txt
 ├── Dockerfile
 ├── README.md
