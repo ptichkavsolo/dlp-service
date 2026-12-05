@@ -5,11 +5,30 @@
 ## Требования
 - Python 3.12+ (или Docker)
 
-## Локальный запуск (без Docker)
+## Как запустить локально (windows)
 
-```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+1. Откройте терминал в папке проекта.
+2. Создайте и активируйте виртуальное окружение:
+   ```powershell
+   python -m venv .venv
+   .venv\Scripts\Activate.ps1
+
+3. Установите зависимости
+
 pip install -r requirements.txt
-cp .env.example .env
+
+4. Создайте файл настроек
+
+Copy-Item .env.example .env
+
+5. Запустите сервис
+
 uvicorn app.main:app --reload
+
+6. Откройте в браузере
+
+Откройте в браузере:
+
+Документация (Swagger): http://127.0.0.1:8000/docs
+
+Проверка статуса: http://127.0.0.1:8000/health
