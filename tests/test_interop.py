@@ -1,12 +1,18 @@
+from contextlib import contextmanager
+
 from fastapi.testclient import TestClient
 
 import app.main as main
 
 
+@contextmanager
 def _client(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "DATABASE_PATH", tmp_path / "checks.sqlite3")
     monkeypatch.setattr(main.settings, "DLP_SERVICE_TOKEN", "test-only-secret")
-    return TestClient(main.app)
+    # Entering TestClient as a context manager runs FastAPI lifespan hooks,
+    # including SQLite schema initialization, before requests are sent.
+    with TestClient(main.app) as client:
+        yield client
 
 
 def _headers():
@@ -14,7 +20,7 @@ def _headers():
 
 
 def test_k2_mask_and_get_are_idempotent(monkeypatch, tmp_path):
-    client = _client(monkeypatch, tmp_path)
+    with _client(monkeypatch, tmp_path) as client:
     payload = {
         "request_id": "req-1",
         "fragments": [
