@@ -1,96 +1,264 @@
-import hashlib
-import os
-import sqlite3
-from pathlib import Path
+from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, status
-from pydantic import BaseModel, Field
+import hashlib
+import hmac
+import json
+import sqlite3
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Literal
+
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
+from app.detector.stub import decide_fragments
 
-DATABASE_PATH = Path(os.getenv("DLP_DATABASE_PATH", "data/tasks.sqlite3"))
+bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def get_connection() -> sqlite3.Connection:
+class Fragment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1)
+    text: str
+
+
+class CheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(min_length=1)
+    fragments: list[Fragment] = Field(min_length=1)
+
+
+class ResultFragment(BaseModel):
+    id: str
+    text: str
+
+
+class Incident(BaseModel):
+    detected: bool
+    entity_counts: dict[str, int]
+
+
+class Done(BaseModel):
+    request_id: str
+    status: Literal["done"] = "done"
+    verdict: Literal["allow", "mask", "block"]
+    fragments: list[ResultFragment]
+    incident: Incident
+    expires_at: str
+
+
+class Pending(BaseModel):
+    request_id: str
+    status: Literal["pending"] = "pending"
+
+
+class Failed(BaseModel):
+    request_id: str
+    status: Literal["failed"] = "failed"
+    error: dict[str, str]
+    expires_at: str
+
+
+DATABASE_PATH = Path(settings.DLP_DATABASE_PATH)
+
+
+def _connection() -> sqlite3.Connection:
     DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DATABASE_PATH, timeout=10)
     connection.row_factory = sqlite3.Row
     return connection
 
 
-def init_database() -> None:
-    with get_connection() as connection:
+def _init_database() -> None:
+    with _connection() as connection:
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS tasks (
-                task_id TEXT PRIMARY KEY,
-                text_sha256 TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending'
-                    CHECK (status IN ('pending', 'done', 'failed'))
+            CREATE TABLE IF NOT EXISTS checks (
+                principal TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                PRIMARY KEY (principal, request_id)
             )
             """
         )
 
 
-init_database()
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _format_utc(value: datetime) -> str:
+    return value.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _authenticate(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+) -> str:
+    configured_token = settings.DLP_SERVICE_TOKEN
+    if not configured_token:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "DLP_NOT_CONFIGURED", "message": "Service authentication is not configured"},
+        )
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "UNAUTHORIZED", "message": "Service authentication required"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if not hmac.compare_digest(credentials.credentials, configured_token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "UNAUTHORIZED", "message": "Invalid service credentials"},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    # MVP has one configured trusted caller: Router.
+    return "router"
+
+
+def _payload_digest(request: CheckRequest) -> str:
+    canonical = json.dumps(
+        request.model_dump(mode="json"),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _load_result(principal: str, request_id: str) -> dict | None:
+    with _connection() as connection:
+        row = connection.execute(
+            "SELECT result_json, expires_at FROM checks WHERE principal = ? AND request_id = ?",
+            (principal, request_id),
+        ).fetchone()
+    if row is None:
+        return None
+    if _utc_now() >= datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00")):
+        return {"expired": True}
+    return json.loads(row["result_json"])
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    _init_database()
+    yield
+
 
 app = FastAPI(
-    title=settings.APP_NAME,
-    description="DLP 2 service skeleton. Sprint 1: локальный запуск и /docs.",
-    version="0.1.0",
+    title="DLP Interoperability API",
+    version="1.0.0",
+    description="K2 DLP interoperability API",
+    lifespan=lifespan,
 )
 
 
-class MaskRequest(BaseModel):
-    task_id: str = Field(min_length=1)
-    text: str
+@app.exception_handler(HTTPException)
+async def safe_http_error(_: Request, exc: HTTPException):
+    from fastapi.responses import JSONResponse
+
+    detail = exc.detail
+    if isinstance(detail, dict) and "code" in detail:
+        error = detail
+    else:
+        error = {"code": "REQUEST_ERROR", "message": "Request could not be processed"}
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"error": error},
+        headers=exc.headers,
+    )
 
 
-@app.get("/health", tags=["system"])
-def health() -> dict:
-    return {"status": "ok", "service": settings.APP_NAME}
+@app.get("/health/ready", tags=["system"])
+def ready() -> dict:
+    if not settings.DLP_SERVICE_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DLP_NOT_CONFIGURED", "message": "Service authentication is not configured"},
+        )
+    try:
+        _init_database()
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "DLP_NOT_READY", "message": "Service storage is unavailable"},
+        ) from None
+    return {"status": "ready"}
 
 
-@app.post("/v1/mask", status_code=status.HTTP_202_ACCEPTED, tags=["mask"])
-def create_mask_task(request: MaskRequest) -> dict:
-    text_sha256 = hashlib.sha256(request.text.encode("utf-8")).hexdigest()
+@app.post(
+    "/interop/v1/check",
+    response_model=Done,
+    responses={202: {"model": Pending}},
+    tags=["interop"],
+)
+def check(request: CheckRequest, principal: str = Depends(_authenticate)) -> dict:
+    fragment_ids = [fragment.id for fragment in request.fragments]
+    if len(fragment_ids) != len(set(fragment_ids)):
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "INVALID_REQUEST", "message": "Fragment identifiers must be unique"},
+        )
 
-    with get_connection() as connection:
+    digest = _payload_digest(request)
+    with _connection() as connection:
         connection.execute("BEGIN IMMEDIATE")
         existing = connection.execute(
-            "SELECT text_sha256, status FROM tasks WHERE task_id = ?",
-            (request.task_id,),
+            """
+            SELECT payload_sha256, result_json, expires_at
+            FROM checks WHERE principal = ? AND request_id = ?
+            """,
+            (principal, request.request_id),
         ).fetchone()
 
         if existing is not None:
-            if existing["text_sha256"] != text_sha256:
+            if not hmac.compare_digest(existing["payload_sha256"], digest):
                 raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="task_id is already used for a different request",
+                    status_code=409,
+                    detail={"code": "REQUEST_ID_CONFLICT", "message": "Request identifier is already in use"},
                 )
-            task_status = existing["status"]
-        else:
-            connection.execute(
-                "INSERT INTO tasks (task_id, text_sha256, status) VALUES (?, ?, 'pending')",
-                (request.task_id, text_sha256),
-            )
-            task_status = "pending"
+            if _utc_now() >= datetime.fromisoformat(existing["expires_at"].replace("Z", "+00:00")):
+                raise HTTPException(
+                    status_code=410,
+                    detail={"code": "RESULT_EXPIRED", "message": "The result has expired"},
+                )
+            return json.loads(existing["result_json"])
 
-    return {"task_id": request.task_id, "status": task_status}
-
-
-@app.get("/v1/mask/{task_id}", tags=["mask"])
-def get_mask_task(task_id: str) -> dict:
-    with get_connection() as connection:
-        task = connection.execute(
-            "SELECT task_id, status FROM tasks WHERE task_id = ?",
-            (task_id,),
-        ).fetchone()
-
-    if task is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="task not found",
+        expires_at = _format_utc(_utc_now() + timedelta(seconds=settings.DLP_RESULT_TTL_SECONDS))
+        decision = decide_fragments([fragment.model_dump() for fragment in request.fragments])
+        result = {
+            "request_id": request.request_id,
+            "status": "done",
+            "verdict": decision["verdict"],
+            "fragments": decision["fragments"],
+            "incident": decision["incident"],
+            "expires_at": expires_at,
+        }
+        connection.execute(
+            """
+            INSERT INTO checks (principal, request_id, payload_sha256, result_json, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (principal, request.request_id, digest, json.dumps(result, ensure_ascii=False), expires_at),
         )
+    return result
 
-    return {"task_id": task["task_id"], "status": task["status"]}
+
+@app.get("/interop/v1/check/{request_id}", response_model=Done, tags=["interop"])
+def get_check(request_id: str, principal: str = Depends(_authenticate)) -> dict:
+    result = _load_result(principal, request_id)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "REQUEST_NOT_FOUND", "message": "Request was not found"},
+        )
+    if result.get("expired"):
+        raise HTTPException(
+            status_code=410,
+            detail={"code": "RESULT_EXPIRED", "message": "The result has expired"},
+        )
+    return result
