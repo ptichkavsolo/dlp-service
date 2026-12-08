@@ -1,6 +1,5 @@
-"""
-Synthetic MVP detector. It never logs or persists source values.
-"""
+
+"""Synthetic MVP detector. It never logs or persists source values."""
 
 from __future__ import annotations
 
@@ -12,7 +11,9 @@ from typing import Any
 import yaml
 
 BLACKLIST_PATH = Path(__file__).resolve().parents[2] / "config" / "blacklist.yaml"
-EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+EMAIL_PATTERN = re.compile(
+    r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
+)
 
 
 def _load_blacklist() -> list[dict[str, str]]:
@@ -33,8 +34,9 @@ def _make_placeholder(entity_type: str, index: int) -> str:
 
 
 def decide_verdict(text: str) -> dict[str, Any]:
-    """Compatibility helper for the existing detector unit tests."""
+    """Compatibility helper for existing detector unit tests."""
     normalized = _normalize(text)
+
     for item in _load_blacklist():
         name = item.get("normalized_name", "")
         if name and name in normalized:
@@ -45,7 +47,9 @@ def decide_verdict(text: str) -> dict[str, Any]:
                 "incident": {
                     "detected": True,
                     "entity_counts": {"organization": 1},
-                    "policy_ids": [item.get("policy_id", "COUNTERPARTY_BLACKLIST")],
+                    "policy_ids": [
+                        item.get("policy_id", "COUNTERPARTY_BLACKLIST")
+                    ],
                     "blocked_entity_types": ["organization"],
                 },
                 "block_reason_code": "BLACKLISTED_COUNTERPARTY",
@@ -54,6 +58,7 @@ def decide_verdict(text: str) -> dict[str, Any]:
     emails = EMAIL_PATTERN.findall(text)
     masked_text = text
     placeholder_map: dict[str, dict[str, str]] = {}
+
     for index, email in enumerate(emails, start=1):
         placeholder = _make_placeholder("email", index)
         masked_text = masked_text.replace(email, placeholder, 1)
@@ -78,8 +83,12 @@ def decide_verdict(text: str) -> dict[str, Any]:
 
 
 def decide_fragments(fragments: list[dict[str, str]]) -> dict[str, Any]:
-    """Apply the synthetic policy independently to every ordered fragment."""
-    results = [(fragment, decide_verdict(fragment["text"])) for fragment in fragments]
+    """Apply the synthetic policy to each ordered K2 fragment."""
+    results = [
+        (fragment, decide_verdict(fragment["text"]))
+        for fragment in fragments
+    ]
+
     counts: dict[str, int] = {}
     for _, result in results:
         for entity_type, count in result["incident"]["entity_counts"].items():
@@ -92,11 +101,12 @@ def decide_fragments(fragments: list[dict[str, str]]) -> dict[str, Any]:
             "incident": {"detected": True, "entity_counts": counts},
         }
 
-    output = []
-    for fragment, result in results:
-        output.append({"id": fragment["id"], "text": result["masked_text"]})
-
+    output = [
+        {"id": fragment["id"], "text": result["masked_text"]}
+        for fragment, result in results
+    ]
     detected = any(result["incident"]["detected"] for _, result in results)
+
     return {
         "verdict": "mask" if detected else "allow",
         "fragments": output,
