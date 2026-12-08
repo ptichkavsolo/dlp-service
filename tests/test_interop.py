@@ -1,26 +1,23 @@
-from contextlib import contextmanager
-
+import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main
 
 
-@contextmanager
-def _client(monkeypatch, tmp_path):
+@pytest.fixture
+def client(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "DATABASE_PATH", tmp_path / "checks.sqlite3")
     monkeypatch.setattr(main.settings, "DLP_SERVICE_TOKEN", "test-only-secret")
-    # Entering TestClient as a context manager runs FastAPI lifespan hooks,
-    # including SQLite schema initialization, before requests are sent.
-    with TestClient(main.app) as client:
-        yield client
+    # Entering TestClient runs FastAPI lifespan and initializes SQLite.
+    with TestClient(main.app) as test_client:
+        yield test_client
 
 
 def _headers():
     return {"Authorization": "Bearer test-only-secret"}
 
 
-def test_k2_mask_and_get_are_idempotent(monkeypatch, tmp_path):
-    with _client(monkeypatch, tmp_path) as client:
+def test_k2_mask_and_get_are_idempotent(client):
     payload = {
         "request_id": "req-1",
         "fragments": [
@@ -45,8 +42,7 @@ def test_k2_mask_and_get_are_idempotent(monkeypatch, tmp_path):
     assert fetched.json() == body
 
 
-def test_k2_block_returns_no_fragments(monkeypatch, tmp_path):
-    client = _client(monkeypatch, tmp_path)
+def test_k2_block_returns_no_fragments(client):
     response = client.post(
         "/interop/v1/check",
         json={
@@ -60,8 +56,7 @@ def test_k2_block_returns_no_fragments(monkeypatch, tmp_path):
     assert response.json()["fragments"] == []
 
 
-def test_k2_duplicate_fragment_ids_rejected(monkeypatch, tmp_path):
-    client = _client(monkeypatch, tmp_path)
+def test_k2_duplicate_fragment_ids_rejected(client):
     response = client.post(
         "/interop/v1/check",
         json={
@@ -77,9 +72,7 @@ def test_k2_duplicate_fragment_ids_rejected(monkeypatch, tmp_path):
     assert response.json()["error"]["code"] == "INVALID_REQUEST"
 
 
-def test_k2_conflicting_payload_rejected(monkeypatch, tmp_path):
-    client = _client(monkeypatch, tmp_path)
-    headers = _headers()
+def test_k2_conflicting_payload_rejected(client):
     first = {
         "request_id": "req-conflict",
         "fragments": [{"id": "f1", "text": "first"}],
@@ -88,25 +81,24 @@ def test_k2_conflicting_payload_rejected(monkeypatch, tmp_path):
         "request_id": "req-conflict",
         "fragments": [{"id": "f1", "text": "changed"}],
     }
-    assert client.post("/interop/v1/check", json=first, headers=headers).status_code == 200
-    response = client.post("/interop/v1/check", json=second, headers=headers)
+    assert client.post("/interop/v1/check", json=first, headers=_headers()).status_code == 200
+    response = client.post("/interop/v1/check", json=second, headers=_headers())
     assert response.status_code == 409
 
 
-def test_k2_authentication_fails_closed(monkeypatch, tmp_path):
-    client = _client(monkeypatch, tmp_path)
+def test_k2_authentication_fails_closed(client):
+    payload = {
+        "request_id": "req-auth",
+        "fragments": [{"id": "f1", "text": "safe"}],
+    }
+    assert client.post("/interop/v1/check", json=payload).status_code == 401
     assert client.post(
         "/interop/v1/check",
-        json={"request_id": "req-auth", "fragments": [{"id": "f1", "text": "safe"}]},
-    ).status_code == 401
-    assert client.post(
-        "/interop/v1/check",
-        json={"request_id": "req-auth", "fragments": [{"id": "f1", "text": "safe"}]},
+        json=payload,
         headers={"Authorization": "Bearer wrong"},
     ).status_code == 401
 
 
-def test_k2_unknown_request_is_404(monkeypatch, tmp_path):
-    client = _client(monkeypatch, tmp_path)
+def test_k2_unknown_request_is_404(client):
     response = client.get("/interop/v1/check/unknown", headers=_headers())
     assert response.status_code == 404
