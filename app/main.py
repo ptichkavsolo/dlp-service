@@ -11,6 +11,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
@@ -155,6 +156,21 @@ app = FastAPI(
     description="K2 DLP interoperability API",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def safe_validation_error(_: Request, __: RequestValidationError):
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(
+        status_code=400,
+        content={
+            "error": {
+                "code": "INVALID_REQUEST",
+                "message": "Request body does not match the API contract",
+            }
+        },
+    )
 
 
 @app.exception_handler(HTTPException)
