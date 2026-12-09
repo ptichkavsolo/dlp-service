@@ -3,14 +3,14 @@
 Адаптированы под K2 Interop 1.0.0 (работа с fragments).
 """
 
-from app.detector.stub import decide_verdict
+from app.detector.stub import decide_fragments
 
 
 def test_allow():
     fragments = [
         {"id": "f1", "text": "Подготовь структуру отчёта за месяц"}
     ]
-    result = decide_verdict(fragments)
+    result = decide_fragments(fragments)
 
     assert result["verdict"] == "allow"
     assert result["fragments"] == fragments
@@ -23,7 +23,7 @@ def test_mask_email():
         {"id": "f1", "text": "Отправь письмо на user@example.com"},
         {"id": "f2", "text": "И копию на admin@test.org"},
     ]
-    result = decide_verdict(fragments)
+    result = decide_fragments(fragments)
 
     assert result["verdict"] == "mask"
     assert len(result["fragments"]) == 2
@@ -46,7 +46,7 @@ def test_block_blacklist():
     fragments = [
         {"id": "f1", "text": "Заключи договор с ООО Рогатые Копыта"}
     ]
-    result = decide_verdict(fragments)
+    result = decide_fragments(fragments)
 
     assert result["verdict"] == "block"
     assert result["fragments"] == []          # по новому контракту
@@ -58,7 +58,7 @@ def test_block_case_insensitive():
     fragments = [
         {"id": "f1", "text": "Работаем с ооо рогатые копыта"}
     ]
-    result = decide_verdict(fragments)
+    result = decide_fragments(fragments)
 
     assert result["verdict"] == "block"
     assert result["fragments"] == []
@@ -71,7 +71,7 @@ def test_preserve_fragment_ids_and_order():
         {"id": "msg-2", "text": "Мой email: test@example.com"},
         {"id": "msg-3", "text": "Пока"},
     ]
-    result = decide_verdict(fragments)
+    result = decide_fragments(fragments)
 
     assert result["verdict"] == "mask"
     assert [f["id"] for f in result["fragments"]] == ["msg-1", "msg-2", "msg-3"]
