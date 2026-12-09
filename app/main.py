@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field
@@ -31,10 +31,9 @@ class CheckRequest(BaseModel):
     request_id: str = Field(min_length=1)
     fragments: list[Fragment] = Field(min_length=1)
 
-
-class ResultFragment(BaseModel):
-    id: str
-    text: str
+class Pending(BaseModel):
+    request_id: str = Field(min_length=1)
+    status: Literal["pending"] = "pending"
 
 
 class Incident(BaseModel):
@@ -42,25 +41,26 @@ class Incident(BaseModel):
     entity_counts: dict[str, int]
 
 
-class Done(BaseModel):
-    request_id: str
-    status: Literal["done"] = "done"
-    verdict: Literal["allow", "mask", "block"]
-    fragments: list[ResultFragment]
-    incident: Incident
-    expires_at: str
-
-
-class Pending(BaseModel):
-    request_id: str
-    status: Literal["pending"] = "pending"
+class FailedError(BaseModel):
+    code: str = Field(min_length=1)
+    message: str = Field(min_length=1)
 
 
 class Failed(BaseModel):
-    request_id: str
+    request_id: str = Field(min_length=1)
     status: Literal["failed"] = "failed"
-    error: dict[str, str]
-    expires_at: str
+    error: FailedError
+    expires_at: str | None = None
+
+
+class Done(BaseModel):
+    request_id: str = Field(min_length=1)
+    status: Literal["done"] = "done"
+    verdict: Literal["allow", "mask", "block"]
+    fragments: list[Fragment]
+    incident: Incident
+    expires_at: str | None = None
+
 
 
 DATABASE_PATH = Path(settings.DLP_DATABASE_PATH)
@@ -87,6 +87,25 @@ def _init_database() -> None:
             )
             """
         )
+
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                principal TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (status IN ('pending', 'done', 'failed')),
+                input_json TEXT,
+                result_json TEXT,
+                error_json TEXT,
+                created_at TEXT NOT NULL,
+                expires_at TEXT,
+                PRIMARY KEY (principal, request_id)
+            )
+            """
+        )
+
 
 
 def _utc_now() -> datetime:
@@ -131,18 +150,235 @@ def _payload_digest(request: CheckRequest) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _create_task(principal: str, request: CheckRequest) -> dict:
+    digest = _payload_digest(request)
+    now = _utc_now()
+    now_text = _format_utc(now)
+
+    input_json = json.dumps(
+        request.model_dump(mode="json"),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    with _connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing = connection.execute(
+            """
+            SELECT payload_sha256, status, result_json, error_json, expires_at
+            FROM tasks
+            WHERE principal = ? AND request_id = ?
+            """,
+            (principal, request.request_id),
+        ).fetchone()
+
+        if existing is not None:
+            if not hmac.compare_digest(existing["payload_sha256"], digest):
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "REQUEST_ID_CONFLICT",
+                        "message": "Request identifier is already in use",
+                    },
+                )
+
+            expires_at = existing["expires_at"]
+
+            if expires_at is not None:
+                expires = datetime.fromisoformat(
+                    expires_at.replace("Z", "+00:00")
+                )
+                if now >= expires:
+                    raise HTTPException(
+                        status_code=410,
+                        detail={
+                            "code": "RESULT_EXPIRED",
+                            "message": "The result has expired",
+                        },
+                    )
+
+            if existing["status"] == "done":
+                return json.loads(existing["result_json"])
+
+            if existing["status"] == "failed":
+                return {
+                    "request_id": request.request_id,
+                    "status": "failed",
+                    "error": json.loads(existing["error_json"]),
+                    "expires_at": expires_at,
+                }
+
+            return {
+                "request_id": request.request_id,
+                "status": "pending",
+                "_created": False,
+            }
+
+        connection.execute(
+            """
+            INSERT INTO tasks (
+                principal,
+                request_id,
+                payload_sha256,
+                status,
+                input_json,
+                result_json,
+                error_json,
+                created_at,
+                expires_at
+            )
+            VALUES (?, ?, ?, 'pending', ?, NULL, NULL, ?, NULL)
+            """,
+            (
+                principal,
+                request.request_id,
+                digest,
+                input_json,
+                now_text,
+            ),
+        )
+
+    return {
+        "request_id": request.request_id,
+        "status": "pending",
+        "_created": True,
+    }
+
+
+def _process_task(principal: str, request_id: str) -> None:
+    with _connection() as connection:
+        row = connection.execute(
+            """
+            SELECT input_json
+            FROM tasks
+            WHERE principal = ? AND request_id = ? AND status = 'pending'
+            """,
+            (principal, request_id),
+        ).fetchone()
+
+    if row is None or row["input_json"] is None:
+        return
+
+    try:
+        request = CheckRequest.model_validate_json(row["input_json"])
+
+        decision = decide_fragments(
+            [fragment.model_dump() for fragment in request.fragments]
+        )
+
+        expires_at = _format_utc(
+            _utc_now() + timedelta(seconds=settings.DLP_RESULT_TTL_SECONDS)
+        )
+
+        result = {
+            "request_id": request_id,
+            "status": "done",
+            "verdict": decision["verdict"],
+            "fragments": decision["fragments"],
+            "incident": decision["incident"],
+            "expires_at": expires_at,
+        }
+
+        # Проверяем структуру результата перед сохранением.
+        Done.model_validate(result)
+
+        with _connection() as connection:
+            connection.execute(
+                """
+                UPDATE tasks
+                SET status = 'done',
+                    input_json = NULL,
+                    result_json = ?,
+                    error_json = NULL,
+                    expires_at = ?
+                WHERE principal = ?
+                  AND request_id = ?
+                  AND status = 'pending'
+                  AND input_json IS NOT NULL
+                """,
+                (
+                    json.dumps(result, ensure_ascii=False),
+                    expires_at,
+                    principal,
+                    request_id,
+                ),
+            )
+
+    except Exception:
+        # Не сохраняем текст исключения: в нём могут быть чувствительные данные.
+        expires_at = _format_utc(
+            _utc_now() + timedelta(seconds=settings.DLP_RESULT_TTL_SECONDS)
+        )
+
+        error = {
+            "code": "PROCESSING_FAILED",
+            "message": "Task processing failed",
+        }
+
+        with _connection() as connection:
+            connection.execute(
+                """
+                UPDATE tasks
+                SET status = 'failed',
+                    input_json = NULL,
+                    result_json = NULL,
+                    error_json = ?,
+                    expires_at = ?
+                WHERE principal = ?
+                  AND request_id = ?
+                  AND status = 'pending'
+                  AND input_json IS NOT NULL
+                """,
+                (
+                    json.dumps(error, ensure_ascii=False),
+                    expires_at,
+                    principal,
+                    request_id,
+                ),
+            )
+
 def _load_result(principal: str, request_id: str) -> dict | None:
     with _connection() as connection:
         row = connection.execute(
-            "SELECT result_json, expires_at FROM checks WHERE principal = ? AND request_id = ?",
+            """
+            SELECT status, result_json, error_json, expires_at
+            FROM tasks
+            WHERE principal = ? AND request_id = ?
+            """,
             (principal, request_id),
         ).fetchone()
+
     if row is None:
         return None
-    if _utc_now() >= datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00")):
-        return {"expired": True}
-    return json.loads(row["result_json"])
 
+    expires_at = row["expires_at"]
+
+    if expires_at is not None:
+        expires = datetime.fromisoformat(
+            expires_at.replace("Z", "+00:00")
+        )
+        if _utc_now() >= expires:
+            return {"expired": True}
+
+    if row["status"] == "pending":
+        return {
+            "request_id": request_id,
+            "status": "pending",
+        }
+
+    if row["status"] == "done":
+        return json.loads(row["result_json"])
+
+    if row["status"] == "failed":
+        return {
+            "request_id": request_id,
+            "status": "failed",
+            "error": json.loads(row["error_json"]),
+            "expires_at": expires_at,
+        }
+
+    return None
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -208,63 +444,52 @@ def ready() -> dict:
 
 @app.post(
     "/interop/v1/check",
-    response_model=Done,
+    response_model=Done | Pending | Failed,
     responses={202: {"model": Pending}},
     tags=["interop"],
 )
-def check(request: CheckRequest, principal: str = Depends(_authenticate)) -> dict:
+def check(
+    request: CheckRequest,
+    background_tasks: BackgroundTasks,
+    response: Response,
+    principal: str = Depends(_authenticate),
+) -> dict:
     fragment_ids = [fragment.id for fragment in request.fragments]
+
     if len(fragment_ids) != len(set(fragment_ids)):
         raise HTTPException(
             status_code=400,
-            detail={"code": "INVALID_REQUEST", "message": "Fragment identifiers must be unique"},
+            detail={
+                "code": "INVALID_REQUEST",
+                "message": "Fragment identifiers must be unique",
+            },
         )
 
-    digest = _payload_digest(request)
-    with _connection() as connection:
-        connection.execute("BEGIN IMMEDIATE")
-        existing = connection.execute(
-            """
-            SELECT payload_sha256, result_json, expires_at
-            FROM checks WHERE principal = ? AND request_id = ?
-            """,
-            (principal, request.request_id),
-        ).fetchone()
+    task = _create_task(principal, request)
+    created = task.pop("_created", False)
 
-        if existing is not None:
-            if not hmac.compare_digest(existing["payload_sha256"], digest):
-                raise HTTPException(
-                    status_code=409,
-                    detail={"code": "REQUEST_ID_CONFLICT", "message": "Request identifier is already in use"},
-                )
-            if _utc_now() >= datetime.fromisoformat(existing["expires_at"].replace("Z", "+00:00")):
-                raise HTTPException(
-                    status_code=410,
-                    detail={"code": "RESULT_EXPIRED", "message": "The result has expired"},
-                )
-            return json.loads(existing["result_json"])
-
-        expires_at = _format_utc(_utc_now() + timedelta(seconds=settings.DLP_RESULT_TTL_SECONDS))
-        decision = decide_fragments([fragment.model_dump() for fragment in request.fragments])
-        result = {
-            "request_id": request.request_id,
-            "status": "done",
-            "verdict": decision["verdict"],
-            "fragments": decision["fragments"],
-            "incident": decision["incident"],
-            "expires_at": expires_at,
-        }
-        connection.execute(
-            """
-            INSERT INTO checks (principal, request_id, payload_sha256, result_json, expires_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (principal, request.request_id, digest, json.dumps(result, ensure_ascii=False), expires_at),
+    if created:
+        background_tasks.add_task(
+            _process_task,
+            principal,
+            request.request_id,
         )
-    return result
+        response.status_code = status.HTTP_202_ACCEPTED
+    elif task["status"] == "pending":
+        response.status_code = status.HTTP_202_ACCEPTED
+    else:
+        response.status_code = status.HTTP_200_OK
+
+    return task
 
 
-@app.get("/interop/v1/check/{request_id}", response_model=Done, tags=["interop"])
+
+@app.get(
+    "/interop/v1/check/{request_id}",
+    response_model=Done | Pending | Failed,
+    tags=["interop"],
+)
+
 def get_check(request_id: str, principal: str = Depends(_authenticate)) -> dict:
     result = _load_result(principal, request_id)
     if result is None:
